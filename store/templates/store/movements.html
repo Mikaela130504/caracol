@@ -1,0 +1,9 @@
+{% extends 'store/base.html' %}{% load quantity_tags %}
+{% block title %}Movimientos y auditoría | El Caracol{% endblock %}
+{% block content %}
+<header class="page-title"><div><h1>Movimientos y auditoría</h1><p>Cada movimiento muestra cómo cambió el inventario y quién fue responsable.</p></div></header>
+<div class="table-responsive panel"><table class="table table-hover align-middle"><thead><tr><th>Fecha y hora</th><th>Acción</th><th>Producto</th><th>Antes</th><th>Después</th><th>Diferencia en inventario</th><th>Usuario</th></tr></thead><tbody>
+{% for m in movements %}<tr><td>{{ m.created_at|date:'d/m/Y H:i:s' }}</td><td><span class="movement-type">{{ m.get_type_display }}</span></td><td><strong>{{ m.product }}</strong></td><td>{{ m.stock_before|quantity_with_unit:m.product.unit }}</td><td>{{ m.stock_after|quantity_with_unit:m.product.unit }}</td><td>{% if m.quantity < 0 %}<span class="difference-out">Salieron {{ m.display_difference }}</span>{% elif m.quantity > 0 %}<span class="difference-in">Ingresaron {{ m.display_difference }}</span>{% else %}<span>Sin cambio</span>{% endif %}</td><td>{{ m.user.username }}</td></tr>{% empty %}<tr><td colspan="7">No existen movimientos.</td></tr>{% endfor %}
+</tbody></table></div>
+<section class="panel mt-4"><h2>Auditoría de acciones</h2><p>Registro de operaciones sensibles realizadas por cada usuario.</p><div class="table-responsive"><table class="table"><thead><tr><th>Fecha</th><th>Usuario</th><th>Acción</th><th>Detalle</th><th>Ruta</th></tr></thead><tbody>{% for a in audits %}<tr><td>{{ a.created_at|date:'d/m/Y H:i:s' }}</td><td>{{ a.user.username|default:'Sistema' }}</td><td>{{ a.action }}</td><td>{{ a.detail|default:'Sin detalle heredado' }}</td><td>{{ a.path }}</td></tr>{% empty %}<tr><td colspan="5">Sin acciones registradas.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

@@ -1,0 +1,19 @@
+{% extends 'store/base.html' %}
+{% block content %}
+<div class="form-panel">
+  <h1>{{ title }}</h1>
+  {% if automatic_code %}<div class="info-box mb-3">El código único del producto se generará automáticamente al guardar.</div>{% endif %}
+  <form method="post">
+    {% csrf_token %}
+    {% for f in form %}
+      <div class="mb-3">
+        <label class="form-label fw-bold">{{ f.label }}</label>{{ f }}
+        {% for e in f.errors %}<div class="text-danger">{{ e }}</div>{% endfor %}
+      </div>
+    {% endfor %}
+    <div class="info-box mb-3">El precio de venta es el valor que se cobrará por la unidad base seleccionada.</div>
+    <button class="btn btn-primary btn-lg">Guardar producto</button>
+    <a class="btn btn-light btn-lg" href="{% url 'products' %}">Cancelar</a>
+  </form>
+</div>
+{% endblock %}

@@ -1,0 +1,5 @@
+{% extends 'store/base.html' %}{% load quantity_tags %}
+{% block title %}Ajustar inventario | El Caracol{% endblock %}
+{% block content %}
+<div class="form-panel"><h1>Ajustar inventario</h1><div class="info-box"><strong>{{ product.name }}</strong><br>Existencia registrada: {{ product|stock_quantity }}<br>Este ajuste quedará guardado con usuario, fecha, cantidad anterior, cantidad nueva y motivo.</div><form method="post">{% csrf_token %}{% for f in form %}<div class="mb-3"><label class="form-label fw-bold">{{ f.label }}</label>{{ f }}{% for e in f.errors %}<div class="text-danger">{{ e }}</div>{% endfor %}</div>{% endfor %}<button class="btn btn-warning btn-lg">Guardar ajuste auditado</button><a class="btn btn-light btn-lg" href="{% url 'products' %}">Cancelar</a></form></div>
+{% endblock %}
