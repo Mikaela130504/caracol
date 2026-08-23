@@ -3,7 +3,7 @@ from decimal import Decimal
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
-from .models import AuditLog, Branch, InventoryMovement, Product, Purchase, PurchaseItem, Sale, SaleItem
+from .models import AuditLog, Branch, CreditAccount, CreditPayment, Customer, InventoryMovement, Product, Purchase, PurchaseItem, Sale, SaleItem
 
 QTY_PRECISION=Decimal('.000001')
 
@@ -29,7 +29,7 @@ def normalize_quantity(product,entered_qty,unit):
     return entered_qty.quantize(QTY_PRECISION)
 
 @transaction.atomic
-def create_sale(user,lines,customer='',paid=0):
+def create_sale(user,lines,customer='',paid=0,credit=False,customer_phone='',customer_identification='',due_date=None,credit_notes='',initial_payment_method='cash'):
     if not isinstance(lines,list) or not lines: raise ValidationError('Agregue al menos un producto a la venta.')
     ids=[]
     try: ids=sorted({int(line['product_id']) for line in lines})
@@ -43,15 +43,55 @@ def create_sale(user,lines,customer='',paid=0):
         qty=normalize_quantity(product,entered,unit); requested[product.pk]+=qty
         if requested[product.pk]>product.stock: raise ValidationError(f'Stock insuficiente para {product.name}. Disponible: {product.stock} {product.get_unit_display().lower()}.')
         amount=(product.sale_price*qty).quantize(Decimal('.01')); subtotal+=amount; prepared.append((product,qty,entered,unit,amount))
-    paid=valid_decimal(paid,'El dinero recibido')
-    if paid<subtotal: raise ValidationError('El valor recibido es menor que el total.')
-    sale=Sale.objects.create(user=user,branch=branch,customer=str(customer).strip()[:160],subtotal=subtotal,tax=0,total=subtotal,paid=paid,change=paid-subtotal)
+    paid=valid_decimal(paid,'El dinero recibido'); customer_name=str(customer).strip()
+    if paid<0: raise ValidationError('El abono no puede ser negativo.')
+    if credit:
+        if not customer_name: raise ValidationError('Escriba el nombre del cliente para una venta a crédito.')
+        if paid>subtotal: raise ValidationError('El abono inicial no puede superar el total de la venta.')
+        if initial_payment_method not in dict(CreditAccount.INITIAL_METHODS): raise ValidationError('La forma del abono inicial no es válida.')
+        change=Decimal('0')
+    else:
+        if paid<subtotal: raise ValidationError('El valor recibido es menor que el total.')
+        change=paid-subtotal
+    sale=Sale.objects.create(user=user,branch=branch,customer=customer_name[:160],payment_type='credit' if credit else 'cash',subtotal=subtotal,tax=0,total=subtotal,paid=paid,change=change)
+    if credit:
+        phone=str(customer_phone).strip()[:30]; identification=str(customer_identification).strip()[:30]
+        customer_obj=Customer.objects.filter(name__iexact=customer_name,phone=phone).first()
+        if not customer_obj: customer_obj=Customer.objects.create(name=customer_name[:160],phone=phone,identification=identification)
+        elif identification and not customer_obj.identification: customer_obj.identification=identification; customer_obj.save(update_fields=['identification'])
+        CreditAccount.objects.create(sale=sale,customer=customer_obj,original_amount=subtotal,initial_payment=paid,initial_payment_method=initial_payment_method,balance=subtotal-paid,due_date=due_date,notes=str(credit_notes).strip())
     for product,qty,entered,unit,amount in prepared:
         before=product.stock; product.stock-=qty; product.save(update_fields=['stock','updated_at'])
         SaleItem.objects.create(sale=sale,product=product,quantity=qty,entered_quantity=entered,transaction_unit=unit,base_unit=product.unit,unit_price=product.sale_price,unit_cost=product.purchase_price,subtotal=amount)
         InventoryMovement.objects.create(product=product,branch=branch,type='SALE',quantity=-qty,stock_before=before,stock_after=product.stock,reference=f'VENTA-{sale.pk}',notes=f'Venta de {entered} {unit}',user=user)
-    AuditLog.objects.create(user=user,action='SALE',path=f'/ventas/{sale.pk}',detail=f'Venta #{sale.pk}; total ${sale.total}; {len(prepared)} línea(s)')
+    AuditLog.objects.create(user=user,action='SALE',path=f'/ventas/{sale.pk}',detail=f'Venta #{sale.pk}; total ${sale.total}; modalidad {sale.get_payment_type_display()}; {len(prepared)} línea(s)')
     return sale
+
+@transaction.atomic
+def record_credit_payment(user,account,amount,method='cash',reference='',notes=''):
+    account=CreditAccount.objects.select_for_update().select_related('sale','customer').get(pk=account.pk)
+    amount=valid_decimal(amount,'El valor del abono')
+    if account.sale.voided: raise ValidationError('No se puede abonar a una venta anulada.')
+    if amount<=0: raise ValidationError('El abono debe ser mayor que cero.')
+    if amount>account.balance: raise ValidationError(f'El abono no puede superar el saldo de ${account.balance}.')
+    if method not in dict(CreditPayment.METHODS): raise ValidationError('La forma de pago no es válida.')
+    payment=CreditPayment.objects.create(account=account,amount=amount,method=method,reference=str(reference).strip()[:100],notes=str(notes).strip()[:250],received_by=user)
+    account.balance-=amount; account.save(update_fields=['balance'])
+    AuditLog.objects.create(user=user,action='CREDIT_PAY',path=f'/cartera/{account.pk}/abonar',detail=f'Abono #{payment.pk} de ${amount} a {account.customer.name}; saldo ${account.balance}')
+    return payment
+
+@transaction.atomic
+def void_credit_payment(user,payment,reason):
+    reason=str(reason).strip()
+    if not reason: raise ValidationError('Escriba el motivo de la anulación del abono.')
+    payment=CreditPayment.objects.select_for_update().select_related('account').get(pk=payment.pk)
+    if payment.voided: raise ValidationError('El abono ya está anulado.')
+    account=CreditAccount.objects.select_for_update().get(pk=payment.account_id)
+    if account.sale.voided: raise ValidationError('La venta está anulada.')
+    account.balance+=payment.amount; account.save(update_fields=['balance'])
+    payment.voided=True; payment.voided_at=timezone.now(); payment.voided_by=user; payment.void_reason=reason[:250]; payment.save(update_fields=['voided','voided_at','voided_by','void_reason'])
+    AuditLog.objects.create(user=user,action='VOID_CREDIT_PAY',path=f'/cartera/abonos/{payment.pk}/anular',detail=f'{reason}; saldo restaurado ${account.balance}')
+    return payment
 
 @transaction.atomic
 def create_purchase(user,supplier,lines,notes='',paid_from_cash=False):
@@ -84,6 +124,7 @@ def void_sale(user,sale,reason):
     if not reason: raise ValidationError('Escriba el motivo de la anulación.')
     sale=Sale.objects.select_for_update().prefetch_related('items__product').get(pk=sale.pk)
     if sale.voided: raise ValidationError('La venta ya está anulada.')
+    if hasattr(sale,'credit_account') and sale.credit_account.payments.filter(voided=False).exists(): raise ValidationError('Anule primero los abonos registrados en Cartera antes de anular esta venta.')
     branch=sale.branch
     for item in sale.items.all():
         product=Product.objects.select_for_update().get(pk=item.product_id); before=product.stock; product.stock+=item.quantity; product.save(update_fields=['stock','updated_at'])

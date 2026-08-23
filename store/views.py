@@ -18,8 +18,8 @@ from openpyxl import Workbook
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 from .forms import ProductForm, StockAdjustmentForm
-from .models import AuditLog, Branch, Category, Product, Supplier, Sale, SaleItem, Purchase, PurchaseItem, InventoryMovement, CashRegister, CashExpense
-from .services import create_sale, create_purchase, void_sale, void_purchase
+from .models import AuditLog, Branch, Category, Product, Supplier, Sale, SaleItem, Purchase, PurchaseItem, InventoryMovement, CashRegister, CashExpense, CreditAccount, CreditPayment, Customer
+from .services import create_sale, create_purchase, void_sale, void_purchase, record_credit_payment, void_credit_payment
 from .quantity_format import quantity_display, transaction_quantity_display
 
 def is_admin(user): return user.is_superuser or user.groups.filter(name='Administrador').exists()
@@ -102,8 +102,39 @@ def pos(request):
 @login_required
 def sale_create(request):
     try:
-        data=json.loads(request.body); sale=create_sale(request.user,data['lines'],data.get('customer',''),data.get('paid',0)); return JsonResponse({'ok':True,'id':sale.id,'total':sale.total,'change':sale.change})
-    except (ValueError,KeyError,ValidationError,Product.DoesNotExist) as e: return JsonResponse({'ok':False,'error':'; '.join(e.messages) if hasattr(e,'messages') else str(e)},status=400)
+        data=json.loads(request.body); due_date=date.fromisoformat(data['due_date']) if data.get('due_date') else None
+        sale=create_sale(request.user,data['lines'],data.get('customer',''),data.get('paid',0),bool(data.get('credit')),data.get('customer_phone',''),data.get('customer_identification',''),due_date,data.get('credit_notes',''),data.get('initial_payment_method','cash'))
+        return JsonResponse({'ok':True,'id':sale.id,'total':sale.total,'change':sale.change,'credit':sale.payment_type=='credit'})
+    except (ValueError,TypeError,KeyError,ValidationError,Product.DoesNotExist) as e: return JsonResponse({'ok':False,'error':'; '.join(e.messages) if hasattr(e,'messages') else str(e)},status=400)
+
+@login_required
+def portfolio(request):
+    q=request.GET.get('q','').strip(); status=request.GET.get('status','open')
+    accounts=CreditAccount.objects.select_related('sale','customer','sale__user').prefetch_related('payments__received_by')
+    if q: accounts=accounts.filter(Q(customer__name__icontains=q)|Q(customer__identification__icontains=q)|Q(customer__phone__icontains=q)|Q(sale__id__icontains=q))
+    accounts=list(accounts[:500])
+    if status=='open': accounts=[x for x in accounts if x.status in ('pending','overdue')]
+    elif status in ('pending','overdue','paid','cancelled'): accounts=[x for x in accounts if x.status==status]
+    all_active=CreditAccount.objects.filter(sale__voided=False)
+    summary={'original':all_active.aggregate(v=Sum('original_amount'))['v'] or 0,'balance':all_active.aggregate(v=Sum('balance'))['v'] or 0,'accounts':all_active.filter(balance__gt=0).count(),'overdue':sum(1 for x in all_active.select_related('sale') if x.status=='overdue')}
+    return render(request,'store/portfolio.html',{'accounts':accounts,'summary':summary,'q':q,'status':status,'admin_view':is_admin(request.user)})
+
+@require_POST
+@login_required
+def credit_payment_create(request,pk):
+    try:
+        account=get_object_or_404(CreditAccount,pk=pk); payment=record_credit_payment(request.user,account,request.POST.get('amount',''),request.POST.get('method','cash'),request.POST.get('reference',''),request.POST.get('notes',''))
+        messages.success(request,f'Abono de ${payment.amount} registrado. Saldo pendiente: ${payment.account.balance}.')
+    except ValidationError as e: messages.error(request,'; '.join(e.messages))
+    return redirect('portfolio')
+
+@require_POST
+@login_required
+@user_passes_test(is_admin)
+def credit_payment_void(request,pk):
+    try: void_credit_payment(request.user,get_object_or_404(CreditPayment,pk=pk),request.POST.get('reason','')); messages.success(request,'Abono anulado y saldo restaurado correctamente.')
+    except ValidationError as e: messages.error(request,'; '.join(e.messages))
+    return redirect('portfolio')
 
 @login_required
 @ensure_csrf_cookie
@@ -214,10 +245,13 @@ def report_pdf(request):
 
 def cash_totals(register):
     sales=Sale.objects.filter(date__date=register.date,voided=False); purchases=Purchase.objects.filter(date__date=register.date,voided=False)
-    received=sales.aggregate(v=Sum('paid'))['v'] or Decimal('0'); change=sales.aggregate(v=Sum('change'))['v'] or Decimal('0'); purchase_total=purchases.filter(paid_from_cash=True).aggregate(v=Sum('total'))['v'] or Decimal('0'); expenses=register.expenses.aggregate(v=Sum('amount'))['v'] or Decimal('0')
-    expected=register.opening_cash+received-change-purchase_total-expenses
+    cash_sales=sales.filter(payment_type='cash'); received=cash_sales.aggregate(v=Sum('paid'))['v'] or Decimal('0'); change=cash_sales.aggregate(v=Sum('change'))['v'] or Decimal('0')
+    credit_initial=CreditAccount.objects.filter(sale__in=sales,initial_payment_method='cash').aggregate(v=Sum('initial_payment'))['v'] or Decimal('0')
+    credit_collections=CreditPayment.objects.filter(paid_at__date=register.date,method='cash',voided=False,account__sale__voided=False).aggregate(v=Sum('amount'))['v'] or Decimal('0')
+    purchase_total=purchases.filter(paid_from_cash=True).aggregate(v=Sum('total'))['v'] or Decimal('0'); expenses=register.expenses.aggregate(v=Sum('amount'))['v'] or Decimal('0')
+    received+=credit_initial; expected=register.opening_cash+received-change+credit_collections-purchase_total-expenses
     difference=(register.counted_cash-expected) if register.counted_cash is not None else None
-    return {'sales_total':sales.aggregate(v=Sum('total'))['v'] or 0,'received':received,'change':change,'purchases_total':purchase_total,'expenses_total':expenses,'expected':expected,'difference':difference}
+    return {'sales_total':sales.aggregate(v=Sum('total'))['v'] or 0,'received':received,'change':change,'credit_collections':credit_collections,'purchases_total':purchase_total,'expenses_total':expenses,'expected':expected,'difference':difference}
 
 @login_required
 def cash_opening(request):

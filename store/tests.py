@@ -4,8 +4,8 @@ import json
 from decimal import Decimal
 from django.test import TestCase, Client
 from django.urls import reverse
-from .models import Branch, Category, Supplier, Product, InventoryMovement, CashRegister
-from .services import create_sale, create_purchase, void_sale, void_purchase
+from .models import Branch, Category, Supplier, Product, InventoryMovement, CashRegister, CreditAccount, CreditPayment
+from .services import create_sale, create_purchase, void_sale, void_purchase, record_credit_payment, void_credit_payment
 from .views import cash_totals
 from .quantity_format import quantity_display
 
@@ -96,6 +96,30 @@ class InventoryWorkflowTests(TestCase):
         response=self.client.post(reverse('product_new'),{'name':'Arroz premium','supplier_name':'Proveedor nuevo','unit':'quintal','stock':'2','minimum_stock':'0.5','purchase_price':'40','sale_price':'50'})
         self.assertRedirects(response,reverse('products')); product=Product.objects.get(name='Arroz premium')
         self.assertRegex(product.internal_code,r'^APX-\d{3}$'); self.assertEqual(product.supplier.name,'Proveedor nuevo'); self.assertEqual(product.unit,'quintal')
+
+class CreditPortfolioTests(TestCase):
+    def setUp(self):
+        self.user=User.objects.create_user('Rosa',password='1234'); self.branch=Branch.objects.create(name='Matriz'); self.category=Category.objects.create(name='General'); self.product=Product.objects.create(internal_code='ARR-001',name='Arroz',category=self.category,stock=5,unit='quintal',minimum_stock=1,purchase_price=80,sale_price=100); self.register=CashRegister.objects.create(date=__import__('django.utils.timezone',fromlist=['localdate']).localdate(),opening_cash=20,opened_by=self.user)
+    def credit_sale(self,paid='10',method='cash'):
+        return create_sale(self.user,[{'product_id':self.product.id,'quantity':'0.5','unit':'quintal'}],customer='Productor Uno',paid=paid,credit=True,customer_phone='0999999999',initial_payment_method=method)
+    def test_credit_sale_creates_account_and_reduces_inventory(self):
+        sale=self.credit_sale(); account=CreditAccount.objects.get(sale=sale); self.product.refresh_from_db()
+        self.assertEqual(sale.payment_type,'credit'); self.assertEqual(sale.total,Decimal('50')); self.assertEqual(account.balance,Decimal('40')); self.assertEqual(self.product.stock,Decimal('4.5'))
+    def test_partial_payments_reduce_balance_and_reject_overpayment(self):
+        account=self.credit_sale().credit_account; payment=record_credit_payment(self.user,account,'15','cash','REC-1'); account.refresh_from_db()
+        self.assertEqual(payment.amount,Decimal('15')); self.assertEqual(account.balance,Decimal('25'))
+        with self.assertRaises(ValidationError): record_credit_payment(self.user,account,'30')
+    def test_void_payment_restores_balance(self):
+        account=self.credit_sale().credit_account; payment=record_credit_payment(self.user,account,'15'); void_credit_payment(self.user,payment,'Registro duplicado'); account.refresh_from_db(); payment.refresh_from_db()
+        self.assertEqual(account.balance,Decimal('40')); self.assertTrue(payment.voided)
+    def test_cash_register_counts_only_cash_credit_collections(self):
+        cash_account=self.credit_sale(paid='10',method='cash').credit_account; transfer_account=create_sale(self.user,[{'product_id':self.product.id,'quantity':'0.5','unit':'quintal'}],customer='Productor Dos',paid='10',credit=True,initial_payment_method='transfer').credit_account
+        record_credit_payment(self.user,cash_account,'5','cash'); record_credit_payment(self.user,transfer_account,'5','transfer')
+        totals=cash_totals(self.register)
+        self.assertEqual(totals['received'],Decimal('10')); self.assertEqual(totals['credit_collections'],Decimal('5')); self.assertEqual(totals['expected'],Decimal('35'))
+    def test_portfolio_page_is_available_to_employee(self):
+        self.credit_sale(); self.client.force_login(self.user); response=self.client.get(reverse('portfolio'))
+        self.assertEqual(response.status_code,200); self.assertContains(response,'Productor Uno'); self.assertContains(response,'$40,00')
 
 class ApiCsrfTests(TestCase):
     def setUp(self):

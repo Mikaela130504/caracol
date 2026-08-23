@@ -15,6 +15,11 @@ class Supplier(models.Model):
     name=models.CharField(max_length=160); phone=models.CharField(max_length=30,blank=True); address=models.CharField(max_length=250,blank=True); notes=models.TextField(blank=True); active=models.BooleanField(default=True)
     def __str__(self): return self.name
 
+class Customer(models.Model):
+    name=models.CharField(max_length=160); identification=models.CharField(max_length=30,blank=True); phone=models.CharField(max_length=30,blank=True); address=models.CharField(max_length=250,blank=True); notes=models.TextField(blank=True); active=models.BooleanField(default=True); created_at=models.DateTimeField(auto_now_add=True)
+    class Meta: ordering=['name']; indexes=[models.Index(fields=['name']),models.Index(fields=['identification'])]
+    def __str__(self): return self.name
+
 class Product(models.Model):
     UNIT_CHOICES=[('unidad','X unidad'),('libra','Libra'),('quintal','Quintal')]
     internal_code=models.CharField(max_length=40,unique=True); barcode=models.CharField(max_length=80,blank=True,null=True,unique=True); name=models.CharField(max_length=160); category=models.ForeignKey(Category,on_delete=models.PROTECT); description=models.TextField(blank=True); brand=models.CharField(max_length=100,blank=True); unit=models.CharField(max_length=20,choices=UNIT_CHOICES,default='unidad'); stock=models.DecimalField(max_digits=15,decimal_places=6,default=0,validators=[MinValueValidator(0)]); minimum_stock=models.DecimalField(max_digits=15,decimal_places=6,default=5,validators=[MinValueValidator(0)]); purchase_price=models.DecimalField(max_digits=12,decimal_places=4,validators=[MinValueValidator(0)]); sale_price=models.DecimalField(max_digits=12,decimal_places=4,validators=[MinValueValidator(0)]); supplier=models.ForeignKey(Supplier,on_delete=models.PROTECT,null=True,blank=True); active=models.BooleanField(default=True); created_at=models.DateTimeField(auto_now_add=True); updated_at=models.DateTimeField(auto_now=True)
@@ -32,10 +37,30 @@ class PurchaseItem(models.Model):
     purchase=models.ForeignKey(Purchase,on_delete=models.CASCADE,related_name='items'); product=models.ForeignKey(Product,on_delete=models.PROTECT); quantity=models.DecimalField(max_digits=15,decimal_places=6,validators=[MinValueValidator(Decimal('0.000001'))]); entered_quantity=models.DecimalField(max_digits=15,decimal_places=6,null=True,blank=True); transaction_unit=models.CharField(max_length=20,default='unidad'); base_unit=models.CharField(max_length=20,default='unidad'); unit_cost=models.DecimalField(max_digits=12,decimal_places=4,validators=[MinValueValidator(0)]); normalized_unit_cost=models.DecimalField(max_digits=12,decimal_places=6,null=True,blank=True); promotion=models.CharField(max_length=250,blank=True); subtotal=models.DecimalField(max_digits=14,decimal_places=2)
 
 class Sale(models.Model):
-    date=models.DateTimeField(auto_now_add=True); user=models.ForeignKey(User,on_delete=models.PROTECT); branch=models.ForeignKey(Branch,on_delete=models.PROTECT); customer=models.CharField(max_length=160,blank=True); subtotal=models.DecimalField(max_digits=14,decimal_places=2); tax=models.DecimalField(max_digits=14,decimal_places=2,default=0); total=models.DecimalField(max_digits=14,decimal_places=2); paid=models.DecimalField(max_digits=14,decimal_places=2); change=models.DecimalField(max_digits=14,decimal_places=2,default=0); voided=models.BooleanField(default=False); voided_at=models.DateTimeField(null=True,blank=True); voided_by=models.ForeignKey(User,on_delete=models.PROTECT,null=True,blank=True,related_name='sales_voided'); void_reason=models.CharField(max_length=250,blank=True)
+    PAYMENT_TYPES=[('cash','Contado'),('credit','Crédito')]
+    date=models.DateTimeField(auto_now_add=True); user=models.ForeignKey(User,on_delete=models.PROTECT); branch=models.ForeignKey(Branch,on_delete=models.PROTECT); customer=models.CharField(max_length=160,blank=True); payment_type=models.CharField(max_length=10,choices=PAYMENT_TYPES,default='cash'); subtotal=models.DecimalField(max_digits=14,decimal_places=2); tax=models.DecimalField(max_digits=14,decimal_places=2,default=0); total=models.DecimalField(max_digits=14,decimal_places=2); paid=models.DecimalField(max_digits=14,decimal_places=2); change=models.DecimalField(max_digits=14,decimal_places=2,default=0); voided=models.BooleanField(default=False); voided_at=models.DateTimeField(null=True,blank=True); voided_by=models.ForeignKey(User,on_delete=models.PROTECT,null=True,blank=True,related_name='sales_voided'); void_reason=models.CharField(max_length=250,blank=True)
 
 class SaleItem(models.Model):
     sale=models.ForeignKey(Sale,on_delete=models.CASCADE,related_name='items'); product=models.ForeignKey(Product,on_delete=models.PROTECT); quantity=models.DecimalField(max_digits=15,decimal_places=6); entered_quantity=models.DecimalField(max_digits=15,decimal_places=6,null=True,blank=True); transaction_unit=models.CharField(max_length=20,default='unidad'); base_unit=models.CharField(max_length=20,default='unidad'); unit_price=models.DecimalField(max_digits=12,decimal_places=4); unit_cost=models.DecimalField(max_digits=12,decimal_places=4); subtotal=models.DecimalField(max_digits=14,decimal_places=2)
+
+class CreditAccount(models.Model):
+    INITIAL_METHODS=[('cash','Efectivo'),('transfer','Transferencia'),('other','Otro')]
+    sale=models.OneToOneField(Sale,on_delete=models.PROTECT,related_name='credit_account'); customer=models.ForeignKey(Customer,on_delete=models.PROTECT,related_name='credit_accounts'); original_amount=models.DecimalField(max_digits=14,decimal_places=2,validators=[MinValueValidator(Decimal('0.01'))]); initial_payment=models.DecimalField(max_digits=14,decimal_places=2,default=0,validators=[MinValueValidator(0)]); initial_payment_method=models.CharField(max_length=12,choices=INITIAL_METHODS,default='cash'); balance=models.DecimalField(max_digits=14,decimal_places=2,validators=[MinValueValidator(0)]); due_date=models.DateField(null=True,blank=True); notes=models.TextField(blank=True); created_at=models.DateTimeField(auto_now_add=True)
+    class Meta: ordering=['-created_at']
+    @property
+    def status(self):
+        from django.utils import timezone
+        if self.sale.voided: return 'cancelled'
+        if self.balance<=0: return 'paid'
+        if self.due_date and self.due_date<timezone.localdate(): return 'overdue'
+        return 'pending'
+    @property
+    def status_label(self): return {'cancelled':'Anulada','paid':'Pagada','overdue':'Vencida','pending':'Pendiente'}[self.status]
+
+class CreditPayment(models.Model):
+    METHODS=[('cash','Efectivo'),('transfer','Transferencia'),('other','Otro')]
+    account=models.ForeignKey(CreditAccount,on_delete=models.PROTECT,related_name='payments'); amount=models.DecimalField(max_digits=14,decimal_places=2,validators=[MinValueValidator(Decimal('0.01'))]); method=models.CharField(max_length=12,choices=METHODS,default='cash'); reference=models.CharField(max_length=100,blank=True); notes=models.CharField(max_length=250,blank=True); received_by=models.ForeignKey(User,on_delete=models.PROTECT,related_name='credit_payments_received'); paid_at=models.DateTimeField(auto_now_add=True); voided=models.BooleanField(default=False); voided_at=models.DateTimeField(null=True,blank=True); voided_by=models.ForeignKey(User,on_delete=models.PROTECT,null=True,blank=True,related_name='credit_payments_voided'); void_reason=models.CharField(max_length=250,blank=True)
+    class Meta: ordering=['-paid_at']
 
 class InventoryMovement(models.Model):
     TYPES=[('PURCHASE','Compra'),('SALE','Venta'),('ADJUSTMENT','Ajuste'),('DAMAGE','Dañado'),('LOSS','Pérdida'),('RETURN','Devolución')]
